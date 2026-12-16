@@ -1,1 +1,76 @@
-# SCANTY-RACE
+# Turbo Racers
+
+3D online 2-player racing game that runs in the browser (and installs to the home screen like an app).
+Three.js graphics, a tiny Node.js server for rooms, 8 cars, a garage, touch / tilt / keyboard controls.
+
+## Play
+
+1. Player A opens the site, picks a car, taps **Create room**, and shares the 5-letter code (or **Copy invite link**).
+2. Player B opens the site (or the invite link), picks a car, enters the code, taps **Join**.
+3. Player A taps **Start race**. 3 laps. Host can **Race again** afterwards.
+4. **Practice alone** works without a server connection.
+
+Controls: keyboard W/A/S/D or arrows, Space = drift. Phone: on-screen buttons (landscape), optional tilt steering
+and auto-gas in the menu (tick *Invert tilt* if it steers the wrong way on your phone).
+
+## Run locally
+
+    npm install
+    npm start          # http://localhost:3000   (set PORT to change)
+
+Open it in two browser tabs to test multiplayer.
+
+## Deploy (any Node.js host, including Enzonic)
+
+Requirements: **Node 18+** and **WebSocket support** (the game connects to `/ws` on the same host and port).
+
+| Setting | Value |
+|---|---|
+| Install command | `npm install` |
+| Start command | `npm start` (runs `node server.js`) |
+| Port | the host's `PORT` environment variable is used automatically (default 3000) |
+| Health check (optional) | `/health` |
+
+A `Dockerfile` is included if your host deploys containers.
+Serve it over **HTTPS**: phones only allow tilt sensors and "install to home screen" on secure pages, and the game
+automatically uses `wss://` when the page is `https://`. If your host sits behind a proxy, make sure it forwards
+WebSocket upgrades on `/ws`.
+
+If a host only offers static hosting (no Node process), the game menu and practice mode work but online rooms will not,
+because rooms need the Node server.
+
+## Put it on GitHub
+
+Upload everything in this folder **except `node_modules`** (the `.gitignore` already excludes it):
+GitHub > New repository > Add file > Upload files (drag the files and folders in) > Commit.
+Then connect the repository to your host.
+
+## Project layout
+
+    server.js              Express (static files) + WebSocket room server
+    public/index.html      UI shell
+    public/style.css
+    public/js/main.js      game loop, menu/lobby, HUD, race flow
+    public/js/cars.js      the 8 cars (stats + 3D models built from shapes)
+    public/js/track.js     track data + 3D scenery
+    public/js/physics.js   arcade car physics, barriers, car-to-car collisions
+    public/js/input.js     keyboard, touch buttons, tilt
+    public/js/net.js       WebSocket client + clock sync
+    public/js/audio.js     engine sound and beeps (WebAudio)
+
+## How multiplayer works
+
+Each player simulates their own car locally (so steering feels instant) and sends position/velocity 20 times a second;
+the server relays it to the other player, who sees a smoothed copy. The server also starts both races at the same
+moment (clock-synced countdown). Lap counting is done on each player's device, which is fine for friends but not
+cheat-proof, so add server-side checks before using this for ranked or competitive play.
+
+## Cars
+
+Eight original designs in popular body styles (pickup, sedan, coupe, hatch, SUV, supercar, muscle, wagon).
+Real brand vehicles are trademarked; to use licensed models, replace the shape-built meshes in `cars.js` with glTF models.
+
+## Ideas to extend
+
+More tracks, AI opponents, more than 2 players (raise `MAX_PLAYERS` in `server.js` and add grid slots),
+tire smoke, replays, accounts and leaderboards.
