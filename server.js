@@ -2,8 +2,9 @@
 
 /**
  * Turbo Racers server.
- * Human controls remain client-predicted for responsiveness. AI racers,
- * participant slots, room tokens, and AI snapshots are server-owned.
+ * Human driving remains client-predicted for responsiveness, while the server
+ * owns validated human race state, AI simulation, collisions, progress, and
+ * reconnect restoration.
  */
 import path from 'node:path';
 import http from 'node:http';
@@ -24,10 +25,13 @@ const TOTAL_RACERS = 6;
 const CAR_COUNT = 8;
 const LAPS = 3;
 const COUNTDOWN_MS = 5000;
-const RECONNECT_GRACE_MS = 30000;
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 30000);
 const SIM_STEP = 1 / 60;
 const SNAPSHOT_INTERVAL_MS = 50;
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const MAX_COORDINATE = 2000;
+const PACKET_MAX_SPEED_FACTOR = 1.6;
+const PACKET_DISTANCE_BUFFER = 5;
 
 const rooms = new Map();
 let nextConnectionId = 1;
@@ -51,14 +55,8 @@ function makeCode() {
   throw new Error('could not allocate room code');
 }
 
-function makeToken() {
-  return randomBytes(24).toString('hex');
-}
-
-function send(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-
+function makeToken() { return randomBytes(24).toString('hex'); }
+function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 function broadcast(room, obj, exceptId) {
   const text = JSON.stringify(obj);
   for (const player of room.players.values()) {
@@ -71,17 +69,14 @@ function clampCar(value) {
   return Math.max(0, Math.min(CAR_COUNT - 1, car));
 }
 
-function clampInput(value) {
-  return Number.isFinite(Number(value)) ? Math.max(-1, Math.min(1, Number(value))) : 0;
-}
+function finite(value) { return Number.isFinite(Number(value)); }
+function numberOr(value, fallback = 0) { return finite(value) ? Number(value) : fallback; }
+function clampInput(value) { return finite(value) ? Math.max(-1, Math.min(1, Number(value))) : 0; }
+function wrapAngle(value) { return Math.atan2(Math.sin(value), Math.cos(value)); }
 
 function participantList(room) {
   const humans = [...room.players.values()].map((player, slot) => ({
-    id: player.id,
-    car: player.car,
-    slot,
-    kind: 'human',
-    host: player.id === room.hostId,
+    id: player.id, car: player.car, slot, kind: 'human', host: player.id === room.hostId,
   }));
   for (let slot = humans.length; slot < TOTAL_RACERS; slot++) {
     humans.push({ id: `ai-${slot}`, car: (slot * 3 + 1) % CAR_COUNT, slot, kind: 'ai' });
@@ -92,51 +87,32 @@ function participantList(room) {
 function roomInfo(room, playerId) {
   const player = room.players.get(playerId);
   return {
-    t: 'room',
-    code: room.code,
-    you: playerId,
-    token: player?.token,
+    t: 'room', code: room.code, you: playerId, token: player?.token,
     host: room.hostId === playerId,
     players: [...room.players.values()].filter((item) => item.connected).map((item) => ({
-      id: item.id,
-      car: item.car,
-      host: item.id === room.hostId,
+      id: item.id, car: item.car, host: item.id === room.hostId,
     })),
   };
 }
 
 function broadcastRoom(room) {
-  for (const player of room.players.values()) {
-    if (player.connected) send(player.ws, roomInfo(room, player.id));
-  }
+  for (const player of room.players.values()) if (player.connected) send(player.ws, roomInfo(room, player.id));
 }
 
-function makeAI(room, participant) {
+function makeRaceState(room, participant) {
   const st = makeCarState();
   const grid = room.track.gridPose(participant.slot);
   Object.assign(st, { x: grid.x, z: grid.z, theta: grid.theta, hint: -1, loc: null });
   return {
-    id: participant.id,
-    carIdx: participant.car,
-    slot: participant.slot,
-    spec: CARS[participant.car],
-    aiProfile: aiProfile(Math.max(0, participant.slot - 1)),
-    st,
-    prevS: grid.s,
-    prog: grid.s - room.track.L,
-    crossings: 0,
-    best: 0,
-    finished: false,
-    finishTime: 0,
+    id: participant.id, carIdx: participant.car, slot: participant.slot, spec: CARS[participant.car], st,
+    prevS: grid.s, prog: grid.s - room.track.L, crossings: 0, best: 0,
+    finished: false, finishTime: 0, lapStart: 0, lastAcceptedAt: 0, collisionLockUntil: 0,
   };
 }
 
-function startRace(room) {
-  room.state = 'race';
-  room.startAt = Date.now() + COUNTDOWN_MS;
-  room.raceParticipants = participantList(room);
-  room.ai = room.raceParticipants.filter((participant) => participant.kind === 'ai').map((participant) => makeAI(room, participant));
-  broadcast(room, { t: 'start', startAt: room.startAt, laps: LAPS, players: room.raceParticipants });
+function makeAI(room, participant) {
+  const race = makeRaceState(room, participant);
+  return { ...race, aiProfile: aiProfile(Math.max(0, participant.slot - 1)) };
 }
 
 function updateProgress(room, racer, now) {
@@ -157,21 +133,93 @@ function updateProgress(room, racer, now) {
   }
   if (!racer.finished && racer.prog >= LAPS * room.track.L) {
     racer.finished = true;
-    racer.finishTime = (now - room.startAt) / 1000;
+    racer.finishTime = Math.max(0, (now - room.startAt) / 1000);
   }
 }
 
-function humanShadows(room) {
-  return [...room.players.values()]
-    .filter((player) => player.connected && player.snapshot)
-    .map((player) => player.snapshot);
+function initializeRace(room) {
+  room.raceParticipants = participantList(room);
+  room.humans = room.raceParticipants.filter((p) => p.kind === 'human').map((p) => {
+    const player = room.players.get(p.id);
+    player.race = makeRaceState(room, p);
+    return player.race;
+  });
+  room.ai = room.raceParticipants.filter((p) => p.kind === 'ai').map((p) => makeAI(room, p));
+}
+
+function startRace(room) {
+  room.state = 'race';
+  room.startAt = Date.now() + COUNTDOWN_MS;
+  room.lastSnapshot = 0;
+  initializeRace(room);
+  broadcast(room, { t: 'start', startAt: room.startAt, laps: LAPS, players: room.raceParticipants });
+}
+
+function allRacers(room) { return [...room.humans, ...room.ai]; }
+function isRaceComplete(room) { return allRacers(room).length > 0 && allRacers(room).every((racer) => racer.finished); }
+
+function payload(racer) {
+  return {
+    id: racer.id, slot: racer.slot, car: racer.carIdx,
+    x: Number(racer.st.x.toFixed(3)), z: Number(racer.st.z.toFixed(3)),
+    th: Number(racer.st.theta.toFixed(4)), vx: Number(racer.st.vx.toFixed(3)), vz: Number(racer.st.vz.toFixed(3)),
+    st: Number(racer.st.steer.toFixed(3)), vf: Number(racer.st.vf.toFixed(3)), vr: Number(racer.st.vr.toFixed(3)),
+    br: racer.st.braking ? 1 : 0, p: Number(racer.prog.toFixed(3)), b: Number(racer.best.toFixed(3)),
+    f: racer.finished ? 1 : 0, ft: Number(racer.finishTime.toFixed(3)),
+  };
+}
+
+function broadcastSnapshots(room, now) {
+  if (now - room.lastSnapshot < SNAPSHOT_INTERVAL_MS) return;
+  room.lastSnapshot = now;
+  broadcast(room, { t: 'ai', at: now, racers: room.ai.map(payload) });
+  broadcast(room, { t: 'state', at: now, racers: allRacers(room).map(payload) });
+}
+
+function sendRaceState(ws, room) {
+  send(ws, { t: 'state', at: Date.now(), racers: allRacers(room).map(payload) });
+}
+
+function validateMovement(room, player, msg, now) {
+  const race = player.race;
+  if (!race) return null;
+  const values = ['x', 'z', 'th', 'vx', 'vz', 'st', 'vf', 'vr'];
+  if (!values.every((key) => finite(msg[key]))) return null;
+  const x = Number(msg.x), z = Number(msg.z), theta = Number(msg.th);
+  const vx = Number(msg.vx), vz = Number(msg.vz), steer = Number(msg.st);
+  const vf = Number(msg.vf), vr = Number(msg.vr);
+  if ([x, z, theta, vx, vz, steer, vf, vr].some((value) => !Number.isFinite(value))) return null;
+  if (Math.abs(x) > MAX_COORDINATE || Math.abs(z) > MAX_COORDINATE || Math.abs(vx) > 120 || Math.abs(vz) > 120) return null;
+  if (Math.hypot(vx, vz) > (race.spec.top / 3.6) * PACKET_MAX_SPEED_FACTOR + 8) return null;
+
+  const elapsed = Math.max(0.05, Math.min(0.5, (now - (race.lastAcceptedAt || now)) / 1000));
+  const maxDistance = Math.hypot(vx, vz) * elapsed + PACKET_DISTANCE_BUFFER;
+  if (Math.hypot(x - race.st.x, z - race.st.z) > maxDistance) return null;
+  if (now < race.collisionLockUntil && Math.hypot(x - race.st.x, z - race.st.z) > 1.5) return null;
+
+  const loc = room.track.locate(x, z, race.st.hint);
+  const next = {
+    x, z, theta: wrapAngle(theta), vx, vz,
+    steer: clampInput(steer), vf, vr, braking: !!msg.br,
+    hint: loc.idx, loc,
+  };
+  return next;
+}
+
+function acceptHumanState(room, player, msg, now) {
+  const next = validateMovement(room, player, msg, now);
+  if (!next) return false;
+  const race = player.race;
+  Object.assign(race.st, next);
+  updateProgress(room, race, now);
+  race.lastAcceptedAt = now;
+  player.lastInputAt = now;
+  return true;
 }
 
 function tickRoom(room, now) {
   if (room.state !== 'race' || now < room.startAt) return;
-  const humans = humanShadows(room);
-  const nearby = [...room.ai, ...humans];
-
+  const nearby = allRacers(room);
   for (const racer of room.ai) {
     if (racer.finished) continue;
     const input = aiInput(racer, nearby, room.track, SIM_STEP);
@@ -179,37 +227,26 @@ function tickRoom(room, now) {
     updateProgress(room, racer, now);
   }
 
-  for (let i = 0; i < room.ai.length; i++) {
-    for (let j = i + 1; j < room.ai.length; j++) {
-      collide(room.ai[i].st, room.ai[i].spec, room.ai[j].st, room.ai[j].spec);
-      collide(room.ai[j].st, room.ai[j].spec, room.ai[i].st, room.ai[i].spec);
+  // Resolve the same shared collision response for every pair. Both sides are
+  // pushed so all clients receive the same authoritative result.
+  const racers = allRacers(room);
+  for (let i = 0; i < racers.length; i++) {
+    for (let j = i + 1; j < racers.length; j++) {
+      const firstHit = collide(racers[i].st, racers[i].spec, racers[j].st, racers[j].spec);
+      const secondHit = collide(racers[j].st, racers[j].spec, racers[i].st, racers[i].spec);
+      if (firstHit || secondHit) {
+        if (racers[i].collisionLockUntil !== undefined) racers[i].collisionLockUntil = now + 150;
+        if (racers[j].collisionLockUntil !== undefined) racers[j].collisionLockUntil = now + 150;
+      }
+      racers[i].st.loc = room.track.locate(racers[i].st.x, racers[i].st.z, racers[i].st.hint);
+      racers[j].st.loc = room.track.locate(racers[j].st.x, racers[j].st.z, racers[j].st.hint);
     }
   }
-
-  if (now - room.lastSnapshot >= SNAPSHOT_INTERVAL_MS) {
-    room.lastSnapshot = now;
-    broadcast(room, {
-      t: 'ai',
-      at: now,
-      racers: room.ai.map((racer) => ({
-        id: racer.id,
-        slot: racer.slot,
-        car: racer.carIdx,
-        x: Number(racer.st.x.toFixed(3)),
-        z: Number(racer.st.z.toFixed(3)),
-        th: Number(racer.st.theta.toFixed(4)),
-        vx: Number(racer.st.vx.toFixed(3)),
-        vz: Number(racer.st.vz.toFixed(3)),
-        st: Number(racer.st.steer.toFixed(3)),
-        vf: Number(racer.st.vf.toFixed(3)),
-        vr: Number(racer.st.vr.toFixed(3)),
-        br: racer.st.braking ? 1 : 0,
-        p: Number(racer.prog.toFixed(3)),
-        b: Number(racer.best.toFixed(3)),
-        f: racer.finished ? 1 : 0,
-        ft: Number(racer.finishTime.toFixed(3)),
-      })),
-    });
+  for (const human of room.humans) updateProgress(room, human, now);
+  broadcastSnapshots(room, now);
+  if (room.state === 'race' && isRaceComplete(room)) {
+    room.state = 'results';
+    broadcast(room, { t: 'race-complete', at: now });
   }
 }
 
@@ -236,13 +273,26 @@ function disconnectPlayer(ws, explicit = false) {
   }
 }
 
+function handleExpiredPlayer(room, player) {
+  room.players.delete(player.id);
+  broadcast(room, { t: 'peer-left', id: player.id });
+  if (room.hostId === player.id) {
+    const successor = [...room.players.values()].find((candidate) => candidate.connected);
+    if (successor) {
+      room.hostId = successor.id;
+      broadcastRoom(room);
+    } else {
+      rooms.delete(room.code);
+    }
+  } else if (room.state === 'lobby') {
+    broadcastRoom(room);
+  }
+}
+
 function reapRooms(now) {
   for (const room of rooms.values()) {
     for (const player of [...room.players.values()]) {
-      if (!player.connected && now - player.disconnectedAt > RECONNECT_GRACE_MS) {
-        room.players.delete(player.id);
-        broadcast(room, { t: 'peer-left', id: player.id });
-      }
+      if (!player.connected && now - player.disconnectedAt > RECONNECT_GRACE_MS) handleExpiredPlayer(room, player);
     }
     if (!room.players.size) rooms.delete(room.code);
   }
@@ -268,25 +318,19 @@ wss.on('connection', (ws) => {
 
     const room = ws.room;
     const player = room?.players.get(ws.playerId);
-
     switch (msg.t) {
       case 'ping':
         send(ws, { t: 'pong', c: msg.c, s: Date.now() });
         break;
-
       case 'create': {
         if (room) return;
         const code = makeCode();
         const id = `p-${nextPlayerId++}`;
-        const playerRecord = { id, ws, token: makeToken(), car: clampCar(msg.car), connected: true, snapshot: null, disconnectedAt: 0 };
-        const created = { code, hostId: id, players: new Map([[id, playerRecord]]), state: 'lobby', track: createTrackData(), ai: [], raceParticipants: [], startAt: 0, lastSnapshot: 0 };
-        rooms.set(code, created);
-        ws.room = created;
-        ws.playerId = id;
-        send(ws, roomInfo(created, id));
+        const record = { id, ws, token: makeToken(), car: clampCar(msg.car), connected: true, race: null, disconnectedAt: 0 };
+        const created = { code, hostId: id, players: new Map([[id, record]]), state: 'lobby', track: createTrackData(), humans: [], ai: [], raceParticipants: [], startAt: 0, lastSnapshot: 0 };
+        rooms.set(code, created); ws.room = created; ws.playerId = id; send(ws, roomInfo(created, id));
         break;
       }
-
       case 'join': {
         if (room) return;
         const code = String(msg.code || '').trim().toUpperCase();
@@ -295,94 +339,62 @@ wss.on('connection', (ws) => {
         if (target.players.size >= MAX_PLAYERS) return send(ws, { t: 'err', msg: 'Room is full.' });
         if (target.state !== 'lobby') return send(ws, { t: 'err', msg: 'That race has already started.' });
         const id = `p-${nextPlayerId++}`;
-        const record = { id, ws, token: makeToken(), car: clampCar(msg.car), connected: true, snapshot: null, disconnectedAt: 0 };
-        target.players.set(id, record);
-        ws.room = target;
-        ws.playerId = id;
-        broadcastRoom(target);
+        const record = { id, ws, token: makeToken(), car: clampCar(msg.car), connected: true, race: null, disconnectedAt: 0 };
+        target.players.set(id, record); ws.room = target; ws.playerId = id; broadcastRoom(target);
         break;
       }
-
       case 'reconnect': {
         if (room) return;
-        const target = rooms.get(String(msg.code || '').toUpperCase());
+        const target = rooms.get(String(msg.code || '').trim().toUpperCase());
         const reconnecting = [...(target?.players.values() || [])].find((item) => item.token === msg.token);
-        if (!target || !reconnecting || (reconnecting.connected && reconnecting.ws !== ws)) {
-          return send(ws, { t: 'err', msg: 'Reconnect session expired.' });
-        }
-        reconnecting.ws = ws;
-        reconnecting.connected = true;
-        reconnecting.disconnectedAt = 0;
-        reconnecting.car = clampCar(msg.car ?? reconnecting.car);
-        ws.room = target;
-        ws.playerId = reconnecting.id;
+        if (!target || !reconnecting || (reconnecting.connected && reconnecting.ws !== ws)) return send(ws, { t: 'err', msg: 'Reconnect session expired.' });
+        reconnecting.ws = ws; reconnecting.connected = true; reconnecting.disconnectedAt = 0;
+        ws.room = target; ws.playerId = reconnecting.id;
         send(ws, roomInfo(target, reconnecting.id));
         if (target.state === 'race') {
           send(ws, { t: 'start', startAt: target.startAt, laps: LAPS, players: target.raceParticipants });
-          send(ws, { t: 'ai', at: Date.now(), racers: target.ai.map((racer) => ({ id: racer.id, slot: racer.slot, car: racer.carIdx, x: racer.st.x, z: racer.st.z, th: racer.st.theta, vx: racer.st.vx, vz: racer.st.vz, st: racer.st.steer, vf: racer.st.vf, vr: racer.st.vr, br: racer.st.braking ? 1 : 0, p: racer.prog, b: racer.best, f: racer.finished ? 1 : 0, ft: racer.finishTime })) });
+          sendRaceState(ws, target);
         }
         break;
       }
-
       case 'car':
-        if (!player || room.state !== 'lobby') return;
-        player.car = clampCar(msg.car);
-        broadcastRoom(room);
+        if (player && room.state === 'lobby') { player.car = clampCar(msg.car); broadcastRoom(room); }
         break;
-
       case 'start':
-        if (!player || room.hostId !== player.id || room.state !== 'lobby') return;
-        startRace(room);
+        if (player && room.hostId === player.id && room.state === 'lobby') startRace(room);
         break;
-
       case 'lobby':
-        if (player && room.hostId === player.id) {
-          room.state = 'lobby';
-          room.ai = [];
-          room.raceParticipants = [];
+        if (player && room.hostId === player.id && room.state === 'results') {
+          room.state = 'lobby'; room.humans = []; room.ai = []; room.raceParticipants = [];
+          for (const candidate of room.players.values()) candidate.race = null;
           broadcastRoom(room);
         }
         break;
-
       case 'leave':
         disconnectPlayer(ws, true);
         break;
-
-      case 's': {
-        if (!player || room.state !== 'race') return;
-        const snapshot = {
-          x: Number(msg.x) || 0,
-          z: Number(msg.z) || 0,
-          theta: Number(msg.th) || 0,
-          vx: Number(msg.vx) || 0,
-          vz: Number(msg.vz) || 0,
-          steer: clampInput(msg.st),
-          vf: Number(msg.vf) || 0,
-          vr: Number(msg.vr) || 0,
-          braking: !!msg.br,
-        };
-        snapshot.loc = room.track.locate(snapshot.x, snapshot.z, -1);
-        player.snapshot = snapshot;
-        broadcast(room, { ...msg, t: 's', id: player.id }, player.id);
+      case 's':
+        if (player && room.state === 'race') {
+          if (acceptHumanState(room, player, msg, now)) {
+            broadcast(room, { t: 's', ...payload(player.race), at: now }, player.id);
+          }
+        }
         break;
-      }
-
       default:
         break;
     }
   });
-
   ws.on('close', () => disconnectPlayer(ws));
   ws.on('error', () => disconnectPlayer(ws));
 });
 
-const simulation = setInterval(() => {
+const simulation = process.env.TEST_SERVER_MODULE ? null : setInterval(() => {
   const now = Date.now();
   for (const room of rooms.values()) tickRoom(room, now);
   reapRooms(now);
 }, Math.round(SIM_STEP * 1000));
 
-const heartbeat = setInterval(() => {
+const heartbeat = process.env.TEST_SERVER_MODULE ? null : setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) { ws.terminate(); continue; }
     ws.isAlive = false;
@@ -391,13 +403,13 @@ const heartbeat = setInterval(() => {
 }, 30000);
 
 function shutdown() {
-  clearInterval(simulation);
-  clearInterval(heartbeat);
+  if (simulation) clearInterval(simulation);
+  if (heartbeat) clearInterval(heartbeat);
   server.close();
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-server.listen(PORT, () => console.log(`Turbo Racers listening on port ${PORT}`));
+if (!process.env.TEST_SERVER_MODULE) server.listen(PORT, () => console.log(`Turbo Racers listening on port ${PORT}`));
 
-export { server, rooms };
+export { server, rooms, validateMovement, acceptHumanState, tickRoom, isRaceComplete, RECONNECT_GRACE_MS };

@@ -65,6 +65,7 @@ const G = {
   bannerText: '',
   bannerUntil: 0,
   resultsShown: false,
+  raceComplete: false,
   hostNotifiedLobby: false,
 };
 
@@ -247,6 +248,8 @@ net.onmessage = (msg) => {
     case 'room': return onRoom(msg);
     case 'start': return onStart(msg);
     case 'ai': return onAISnapshot(msg);
+    case 'state': return onAuthoritativeState(msg);
+    case 'race-complete': G.raceComplete = true; return;
     case 's': return onRemoteState(msg);
     case 'peer-left': return onPeerLeft(msg);
     case 'closed': net.clearSession(); setStatus('The host closed the room.'); return backToMenu();
@@ -338,6 +341,34 @@ function onAISnapshot(msg) {
   }
 }
 
+function onAuthoritativeState(msg) {
+  for (const snapshot of msg.racers || []) {
+    const racer = G.racers.get(snapshot.id);
+    if (!racer) continue;
+    racer.prog = snapshot.p;
+    racer.best = snapshot.b || 0;
+    racer.crossings = Math.max(racer.crossings, Math.floor(Math.max(0, racer.prog) / track.L) + (racer.prog >= 0 ? 1 : 0));
+    if (snapshot.f && !racer.finished) {
+      racer.finished = true;
+      racer.finishTime = snapshot.ft;
+    }
+    if (racer.isMe) {
+      const correction = Math.hypot(racer.st.x - snapshot.x, racer.st.z - snapshot.z);
+      if (correction > 0.25) {
+        racer.st.x = snapshot.x; racer.st.z = snapshot.z; racer.st.theta = snapshot.th;
+        racer.st.vx = snapshot.vx; racer.st.vz = snapshot.vz;
+      }
+      racer.st.loc = track.locate(racer.st.x, racer.st.z, racer.st.hint);
+      continue;
+    }
+    racer.target = {
+      x: snapshot.x, z: snapshot.z, th: snapshot.th,
+      vx: snapshot.vx, vz: snapshot.vz, st: snapshot.st,
+      vf: snapshot.vf, vr: snapshot.vr, br: snapshot.br, at: performance.now(),
+    };
+  }
+}
+
 function onPeerLeft(msg) {
   const r = G.racers.get(msg.id);
   if (r) removeRacer(r);
@@ -361,6 +392,7 @@ function beginRace(startAt) {
   G.phase = 'countdown';
   G.lastBeep = -1;
   G.resultsShown = false;
+  G.raceComplete = false;
   G.hostNotifiedLobby = false;
   for (const r of G.racers.values()) placeOnGrid(r);
   Input.calibrate();
@@ -376,7 +408,7 @@ function startSolo() {
 
 function raceAgain() {
   if (G.online) {
-    if (G.isHost) net.send({ t: 'start' });
+    if (G.isHost && G.raceComplete) net.send({ t: 'lobby' });
   } else {
     beginRace(Date.now() + 4500);
   }
@@ -596,7 +628,6 @@ function updateHud(now) {
     G.resultsShown = true;
     $('results').hidden = false;
     $('touch').hidden = true;
-    if (G.online && G.isHost && !G.hostNotifiedLobby) { G.hostNotifiedLobby = true; net.send({ t: 'lobby' }); }
   }
   if (G.resultsShown) {
     const rows = order.map((r, i) => {
@@ -606,7 +637,7 @@ function updateHud(now) {
     });
     const html = rows.join('');
     if ($('resultRows').dataset.h !== html) { $('resultRows').dataset.h = html; $('resultRows').innerHTML = html; }
-    const canRestart = !G.online || G.isHost;
+    const canRestart = !G.online || (G.isHost && G.raceComplete);
     $('btnAgain').hidden = !canRestart;
     $('resultWait').hidden = canRestart;
   }

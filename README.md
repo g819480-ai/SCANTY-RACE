@@ -7,7 +7,7 @@ and touch / tilt / keyboard controls.
 ## Play
 
 1. Player A opens the site, picks a car, taps **Create room**, and uses **Copy room code**.
-2. Player B opens the site (or the invite link), picks a car, enters the code, and taps **Join**.
+2. Player B opens the site, picks a car, enters the code, and taps **Join**.
 3. Player A taps **Start race**. Both humans race alongside four AI opponents.
 4. **Practice alone** starts one human against five AI opponents without a server connection.
 
@@ -19,7 +19,7 @@ and auto-gas in the menu (tick *Invert tilt* if it steers the wrong way on your 
     npm install
     npm start          # http://localhost:3000   (set PORT to change)
 
-Open it in two browser tabs to test multiplayer.
+Open it in two browser tabs to test multiplayer. The project includes protocol tests with `npm test`.
 
 ## Deploy (any Node.js host, including Enzonic)
 
@@ -61,10 +61,21 @@ Then connect the repository to your host.
 
 ## How multiplayer works
 
-Each human player simulates their own car locally (so steering feels instant) and sends position/velocity 20 times a second;
-the server relays it to the other player, who sees a smoothed copy. The server starts both races at the same moment
-and sends the six participant slots. Four AI opponents are simulated independently on each client with the same
-track-based controller. Lap counting and results are still client-side and are not cheat-proof for ranked play.
+The server creates the six participant slots and owns the race clock, AI simulation, AI positions, collision resolution,
+track progress, lap crossings, finish times, and race-complete state. In a two-human room, both human players share four
+server-simulated AI opponents; in a one-human room, the server supplies five AI opponents. AI snapshots and combined race
+state snapshots are broadcast to every connected device, so all clients render the same AI transforms and progress.
+
+Human driving remains client-predicted for responsive keyboard and touchscreen controls. Clients send compact position and
+velocity reports, but the server validates finite values, coordinates, speed, displacement, and collision corrections before
+accepting them. The server computes human progress and finish state rather than trusting client-reported lap or result data.
+Authoritative corrections are sent back as snapshots and are used to restore a reconnecting human's position, velocity,
+progress, lap, best time, and finish status.
+
+Room codes remain five characters from an ambiguity-resistant alphabet and are generated with a cryptographically secure
+random source. Each human receives a random reconnect token. Temporary disconnects retain the player record for a grace
+period; a valid token restores the same race state. If a disconnected host does not return before the grace period expires,
+the remaining connected player becomes host. Explicit host departure closes the room as a controlled action.
 
 ## Cars
 
