@@ -231,20 +231,26 @@ async function joinRoom() {
   } catch (e) { setStatus(e.message); }
 }
 
-net.onclose = () => {
-  if (!G.online) return;
-  setStatus('Connection lost.');
-  backToMenu();
+net.onclose = (transient) => {
+  if (!G.online || !transient) return;
+  setStatus('Connection lost. Reconnecting...');
+  const retry = async () => {
+    if (!G.online || net.open || !net.session) return;
+    try { await net.connect(); setStatus('Reconnected.'); }
+    catch { if (G.online) setTimeout(retry, 1500); }
+  };
+  setTimeout(retry, 250);
 };
 
 net.onmessage = (msg) => {
   switch (msg.t) {
     case 'room': return onRoom(msg);
     case 'start': return onStart(msg);
+    case 'ai': return onAISnapshot(msg);
     case 's': return onRemoteState(msg);
     case 'peer-left': return onPeerLeft(msg);
-    case 'closed': setStatus('The host closed the room.'); return backToMenu();
-    case 'err': setStatus(msg.msg); return;
+    case 'closed': net.clearSession(); setStatus('The host closed the room.'); return backToMenu();
+    case 'err': if (/reconnect session expired/i.test(msg.msg || '')) net.clearSession(); setStatus(msg.msg); return;
     default: return;
   }
 };
@@ -259,6 +265,7 @@ function onRoom(msg) {
   G.isHost = msg.host;
   G.roomCode = msg.code;
   G.players = msg.players;
+  if (msg.token) net.setSession(msg.code, msg.token);
 
   const ids = new Set(msg.players.map((p) => p.id));
   for (const r of [...G.racers.values()]) if (!ids.has(r.id)) removeRacer(r);
@@ -279,7 +286,7 @@ function onRoom(msg) {
   if (G.phase === 'menu') {
     showMenu('lobby');
     renderLobby();
-    setStatus(G.players.length >= 2 ? 'Friend connected. Pick your car!' : 'Share the room code or invite link.');
+    setStatus(G.players.length >= 2 ? 'Friend connected. Pick your car!' : 'Share the room code with a friend.');
   }
 }
 
@@ -310,6 +317,25 @@ function onRemoteState(m) {
   r.prog = m.p;
   r.best = m.b || 0;
   if (m.f && !r.finished) { r.finished = true; r.finishTime = m.ft; }
+}
+
+function onAISnapshot(msg) {
+  for (const snapshot of msg.racers || []) {
+    const racer = G.racers.get(snapshot.id);
+    if (!racer || !racer.isAI) continue;
+    racer.target = {
+      x: snapshot.x, z: snapshot.z, th: snapshot.th,
+      vx: snapshot.vx, vz: snapshot.vz, st: snapshot.st,
+      vf: snapshot.vf, vr: snapshot.vr, br: snapshot.br,
+      at: performance.now(),
+    };
+    racer.prog = snapshot.p;
+    racer.best = snapshot.b || 0;
+    if (snapshot.f && !racer.finished) {
+      racer.finished = true;
+      racer.finishTime = snapshot.ft;
+    }
+  }
 }
 
 function onPeerLeft(msg) {
@@ -419,7 +445,7 @@ function update(dt) {
     accumulator += Math.min(dt, 0.1);
     while (accumulator >= STEP) {
       accumulator -= STEP;
-      const localRacers = [...G.racers.values()].filter((r) => r.isMe || r.isAI);
+      const localRacers = [...G.racers.values()].filter((r) => r.isMe || (!G.online && r.isAI));
       for (const r of localRacers) {
         const inp = r.isMe
           ? (G.phase === 'racing' && !r.finished ? Input.get() : { steer: 0, throttle: 0, brake: 1, handbrake: false })
@@ -437,7 +463,7 @@ function update(dt) {
         }
       }
       for (const remote of G.racers.values()) {
-        if (remote.isMe || remote.isAI || !remote.target) continue;
+        if (remote.isMe || !remote.target) continue;
         const hit = collide(me.st, me.spec, remote.st, CARS[remote.carIdx]);
         if (hit > 3) Sound.thud();
       }
@@ -615,11 +641,6 @@ $('codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') joinR
 $('codeInput').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
 $('btnStart').onclick = () => { Sound.init(); net.send({ t: 'start' }); };
 $('btnLeave').onclick = () => { setStatus('Left the room.'); backToMenu(); };
-$('btnCopy').onclick = async () => {
-  const url = `${location.origin}/?room=${G.roomCode}`;
-  try { await navigator.clipboard.writeText(url); setStatus('Invite link copied!'); }
-  catch { setStatus(url); }
-};
 $('btnCopyCode').onclick = async () => {
   try { await navigator.clipboard.writeText(G.roomCode); setStatus('Room code copied!'); }
   catch { setStatus(G.roomCode); }

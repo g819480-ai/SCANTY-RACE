@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "3D online 2-player racing game that runs in the browser (Three.js + WebSocket rooms).",
   "main": "server.js",
+  "type": "module",
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js"
