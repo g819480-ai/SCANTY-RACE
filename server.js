@@ -220,9 +220,23 @@ function acceptHumanState(room, player, msg, now) {
 function tickRoom(room, now) {
   if (room.state !== 'race' || now < room.startAt) return;
   const nearby = allRacers(room);
+  // Every AI plans from the same pre-step state. Passing decisions must not see
+  // partially updated positions merely because an AI happened to be iterated first.
+  const decisionSnapshot = nearby.map((racer) => ({
+    id: racer.id, slot: racer.slot, finished: racer.finished, prog: racer.prog,
+    st: {
+      ...racer.st,
+      loc: racer.st.loc || room.track.locate(racer.st.x, racer.st.z, racer.st.hint),
+    },
+  }));
+  const aiInputs = new Map();
   for (const racer of room.ai) {
     if (racer.finished) continue;
-    const input = aiInput(racer, nearby, room.track, SIM_STEP);
+    aiInputs.set(racer.id, aiInput(racer, decisionSnapshot, room.track, SIM_STEP));
+  }
+  for (const racer of room.ai) {
+    if (racer.finished) continue;
+    const input = aiInputs.get(racer.id);
     stepCar(racer.st, racer.spec, input, SIM_STEP, room.track);
     updateProgress(room, racer, now);
   }

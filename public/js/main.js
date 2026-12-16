@@ -478,10 +478,20 @@ function update(dt) {
     while (accumulator >= STEP) {
       accumulator -= STEP;
       const localRacers = [...G.racers.values()].filter((r) => r.isMe || (!G.online && r.isAI));
+      const decisionSnapshot = [...G.racers.values()].map((r) => ({
+        id: r.id, slot: r.slot, finished: r.finished, prog: r.prog,
+        st: { ...r.st, loc: r.st.loc || track.locate(r.st.x, r.st.z, r.st.hint) },
+      }));
+      const aiInputs = new Map();
+      for (const r of localRacers) {
+        if (r.isAI && G.phase === 'racing' && !r.finished) {
+          aiInputs.set(r.id, aiInput(r, decisionSnapshot, track, STEP));
+        }
+      }
       for (const r of localRacers) {
         const inp = r.isMe
           ? (G.phase === 'racing' && !r.finished ? Input.get() : NEUTRAL_INPUT)
-          : (G.phase === 'racing' && !r.finished ? aiInput(r, [...G.racers.values()], track, STEP) : NEUTRAL_INPUT);
+          : (G.phase === 'racing' && !r.finished ? aiInputs.get(r.id) : NEUTRAL_INPUT);
         const impact = stepCar(r.st, r.spec, inp, STEP, track);
         if (impact > 6 && r.isMe) Sound.thud();
         if (G.phase === 'racing') updateProgress(r);
@@ -498,6 +508,10 @@ function update(dt) {
         if (remote.isMe || !remote.target) continue;
         const hit = collide(me.st, me.spec, remote.st, CARS[remote.carIdx]);
         if (hit > 3) Sound.thud();
+      }
+      for (const r of localRacers) {
+        r.st.loc = track.locate(r.st.x, r.st.z, r.st.hint);
+        r.st.hint = r.st.loc.idx;
       }
     }
   }

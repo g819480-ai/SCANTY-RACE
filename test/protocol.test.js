@@ -62,25 +62,48 @@ after(() => serverProcess?.kill('SIGTERM'));
 test('six racers and identical authoritative AI snapshots reach both clients', async () => {
   const a = await openSocket(); const ai = inbox(a);
   send(a, { t: 'create', car: 1 });
-  const room = await ai.next('room');
-  const b = await openSocket(); const bi = inbox(b);
-  send(b, { t: 'join', code: room.code, car: 2 });
-  await bi.next('room'); await ai.next('room');
-  send(a, { t: 'start' });
-  const startA = await ai.next('start'); const startB = await bi.next('start');
-  assert.equal(startA.players.length, 6);
-  assert.equal(startB.players.length, 6);
-  assert.equal(startA.players.filter((p) => p.kind === 'ai').length, 4);
-  const snapshotA = await ai.next('ai');
-  const snapshotB = await bi.next('ai');
-  assert.deepEqual(snapshotA.racers, snapshotB.racers);
-  assert.equal(snapshotA.racers.length, 4);
-  assert.ok(snapshotA.racers.every((racer) => racer.vf > 0), 'all private multiplayer AI racers should accelerate forward after GO');
-  const stateA = await ai.next('state');
-  const stateB = await bi.next('state');
-  assert.equal(stateA.racers.length, 6);
-  assert.deepEqual(stateA.racers, stateB.racers);
-  a.close(); b.close();
+  let b;
+  try {
+    const room = await ai.next('room');
+    b = await openSocket(); const bi = inbox(b);
+    send(b, { t: 'join', code: room.code, car: 2 });
+    await bi.next('room'); await ai.next('room');
+    send(a, { t: 'start' });
+    const startA = await ai.next('start'); const startB = await bi.next('start');
+    assert.equal(startA.players.length, 6);
+    assert.equal(startB.players.length, 6);
+    assert.equal(startA.players.filter((p) => p.kind === 'ai').length, 4);
+    const snapshotA = await ai.next('ai');
+    const snapshotB = await bi.next('ai');
+    assert.deepEqual(snapshotA.racers, snapshotB.racers);
+    assert.equal(snapshotA.racers.length, 4);
+    assert.ok(snapshotA.racers.every((racer) => racer.vf > 0), 'all private multiplayer AI racers should accelerate forward after GO');
+    const nextProgress = async (next) => {
+      for (let tries = 0; tries < 24; tries++) {
+        const message = await next('ai');
+        if (message.at > snapshotA.at && snapshotA.racers.every((racer) => {
+          const later = message.racers.find((candidate) => candidate.id === racer.id);
+          return later && later.p > racer.p;
+        })) return message;
+      }
+      throw new Error('private multiplayer AI did not publish a progress-advanced snapshot');
+    };
+    const advanceA = await nextProgress(ai.next);
+    let advanceB = await bi.next('ai');
+    for (let tries = 0; advanceB.at < advanceA.at && tries < 24; tries++) advanceB = await bi.next('ai');
+    assert.equal(advanceB.at, advanceA.at, 'both clients should receive the same later authoritative tick');
+    assert.deepEqual(advanceA.racers, advanceB.racers);
+    for (const racer of snapshotA.racers) {
+      const later = advanceA.racers.find((candidate) => candidate.id === racer.id);
+      assert.ok(later.p > racer.p, `${racer.id} should continue advancing after GO`);
+    }
+    const stateA = await ai.next('state');
+    const stateB = await bi.next('state');
+    assert.equal(stateA.racers.length, 6);
+    assert.deepEqual(stateA.racers, stateB.racers);
+  } finally {
+    a.close(); b?.close();
+  }
 });
 
 test('invalid movement packets are rejected and cannot teleport a human', async () => {
