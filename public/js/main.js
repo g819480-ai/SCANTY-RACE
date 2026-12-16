@@ -5,6 +5,7 @@ import { makeCarState, stepCar, collide, lerpAngle } from './physics.js';
 import { Input } from './input.js';
 import { Net } from './net.js';
 import { Sound } from './audio.js';
+import { aiInput, aiProfile } from './ai.js';
 
 const $ = (id) => document.getElementById(id);
 const STEP = 1 / 120;
@@ -76,8 +77,12 @@ function selectedCar() {
 }
 
 function makeRacer(id, carIdx, slot, isMe) {
+  const isAI = id.startsWith('ai-');
   const r = {
-    id, carIdx, slot, isMe,
+    id, carIdx, slot, isMe, isAI,
+    kind: isAI ? 'ai' : 'human',
+    aiProfile: isAI ? aiProfile(Math.max(0, slot - 1)) : null,
+    spec: CARS[carIdx],
     mesh: null,
     st: makeCarState(),
     prog: 0, prevS: 0, crossings: 0,
@@ -128,6 +133,10 @@ function ensureSolo() {
   G.isHost = true;
   G.me = makeRacer('me', selectedCar(), 0, true);
   G.racers.set('me', G.me);
+  for (let slot = 1; slot < 6; slot++) {
+    const r = makeRacer(`ai-${slot}`, (slot * 3 + 1) % CARS.length, slot, false);
+    G.racers.set(r.id, r);
+  }
 }
 
 function syncMesh(r, dt) {
@@ -176,7 +185,7 @@ function changeCar(dir) {
   const idx = (selectedCar() + dir + CARS.length) % CARS.length;
   localStorage.setItem('tr_car', String(idx));
   refreshGarage();
-  if (G.me) { G.me.carIdx = idx; attachMesh(G.me); placeMeshOnly(G.me); }
+  if (G.me) { G.me.carIdx = idx; G.me.spec = CARS[idx]; attachMesh(G.me); placeMeshOnly(G.me); }
   if (G.online && net.open) net.send({ t: 'car', car: idx });
 }
 
@@ -188,7 +197,7 @@ function renderLobby() {
     const you = p.id === G.youId;
     return `<div>${you ? 'You' : 'Friend'}${p.host ? ' (host)' : ''}: <b>${CARS[p.car].name}</b></div>`;
   });
-  if (G.players.length < 2) rows.push('<div class="muted">Waiting for a friend to join...</div>');
+  if (G.players.length < 2) rows.push('<div class="muted">Waiting for a friend to join... Four AI racers join every race.</div>');
   $('players').innerHTML = rows.join('');
   $('btnStart').hidden = !G.isHost;
   $('btnStart').textContent = G.players.length >= 2 ? 'Start race' : 'Start (practice alone)';
@@ -276,9 +285,20 @@ function onRoom(msg) {
 
 function onStart(msg) {
   G.laps = msg.laps;
+  const ids = new Set(msg.players.map((p) => p.id));
+  for (const r of [...G.racers.values()]) if (!ids.has(r.id)) removeRacer(r);
   msg.players.forEach((p) => {
-    const r = G.racers.get(p.id);
-    if (r) { r.slot = p.slot; if (r.carIdx !== p.car) { r.carIdx = p.car; attachMesh(r); } }
+    let r = G.racers.get(p.id);
+    if (!r) {
+      r = makeRacer(p.id, p.car, p.slot, p.id === G.youId);
+      G.racers.set(p.id, r);
+    }
+    r.slot = p.slot;
+    r.kind = p.kind || (p.id.startsWith('ai-') ? 'ai' : 'human');
+    r.isAI = r.kind === 'ai';
+    r.aiProfile = r.isAI ? aiProfile(Math.max(0, p.slot - 1)) : null;
+    r.spec = CARS[p.car];
+    if (r.carIdx !== p.car) { r.carIdx = p.car; attachMesh(r); }
   });
   beginRace(msg.startAt);
 }
@@ -344,6 +364,12 @@ function ranked() {
   });
 }
 
+function racerName(r) {
+  if (r.isMe) return 'You';
+  if (r.isAI) return r.aiProfile?.name || `AI ${r.slot}`;
+  return 'Opponent';
+}
+
 const fmt = (t) => (t > 0 ? `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(3).padStart(6, '0')}` : '--:--.---');
 
 function updateProgress(r) {
@@ -388,23 +414,33 @@ function update(dt) {
     for (const r of G.racers.values()) r.lapStart = now;
   }
 
-  // Local physics (fixed step)
+  // Local physics (fixed step). AI racers use the same physics engine as the human.
   if (me && (G.phase === 'countdown' || G.phase === 'racing')) {
     accumulator += Math.min(dt, 0.1);
     while (accumulator >= STEP) {
       accumulator -= STEP;
-      let inp;
-      if (G.phase === 'racing' && !me.finished) inp = Input.get();
-      else inp = { steer: 0, throttle: 0, brake: 1, handbrake: false };
-
-      const impact = stepCar(me.st, CARS[me.carIdx], inp, STEP, track);
-      for (const o of G.racers.values()) {
-        if (o.isMe || !o.target) continue;
-        const hit = collide(me.st, CARS[me.carIdx], o.st, CARS[o.carIdx]);
+      const localRacers = [...G.racers.values()].filter((r) => r.isMe || r.isAI);
+      for (const r of localRacers) {
+        const inp = r.isMe
+          ? (G.phase === 'racing' && !r.finished ? Input.get() : { steer: 0, throttle: 0, brake: 1, handbrake: false })
+          : (G.phase === 'racing' && !r.finished ? aiInput(r, [...G.racers.values()], track, STEP) : { steer: 0, throttle: 0, brake: 1, handbrake: false });
+        const impact = stepCar(r.st, r.spec, inp, STEP, track);
+        if (impact > 6 && r.isMe) Sound.thud();
+        if (G.phase === 'racing') updateProgress(r);
+      }
+      for (let i = 0; i < localRacers.length; i++) {
+        for (let j = i + 1; j < localRacers.length; j++) {
+          const a = localRacers[i], b = localRacers[j];
+          const hit = collide(a.st, a.spec, b.st, b.spec);
+          collide(b.st, b.spec, a.st, a.spec);
+          if (hit > 6 && (a.isMe || b.isMe)) Sound.thud();
+        }
+      }
+      for (const remote of G.racers.values()) {
+        if (remote.isMe || remote.isAI || !remote.target) continue;
+        const hit = collide(me.st, me.spec, remote.st, CARS[remote.carIdx]);
         if (hit > 3) Sound.thud();
       }
-      if (impact > 6) Sound.thud();
-      if (G.phase === 'racing') updateProgress(me);
     }
   }
 
@@ -538,7 +574,7 @@ function updateHud(now) {
   }
   if (G.resultsShown) {
     const rows = order.map((r, i) => {
-      const who = r.isMe ? 'You' : 'Opponent';
+      const who = racerName(r);
       const val = r.finished ? fmt(r.finishTime) : `${Math.min(99, Math.max(0, Math.round((r.prog / (G.laps * L)) * 100)))}%`;
       return `<div class="rr"><span>${i + 1}. ${who} <small class="muted">${CARS[r.carIdx].name}</small></span><b>${val}</b></div>`;
     });
@@ -583,6 +619,10 @@ $('btnCopy').onclick = async () => {
   const url = `${location.origin}/?room=${G.roomCode}`;
   try { await navigator.clipboard.writeText(url); setStatus('Invite link copied!'); }
   catch { setStatus(url); }
+};
+$('btnCopyCode').onclick = async () => {
+  try { await navigator.clipboard.writeText(G.roomCode); setStatus('Room code copied!'); }
+  catch { setStatus(G.roomCode); }
 };
 $('prevCar').onclick = () => changeCar(-1);
 $('nextCar').onclick = () => changeCar(1);

@@ -14,6 +14,7 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 2;
+const TOTAL_RACERS = 6;
 const CAR_COUNT = 8;
 const LAPS = 3;
 const COUNTDOWN_MS = 5000;
@@ -150,7 +151,10 @@ wss.on('connection', (ws) => {
       case 'start': {
         if (!room || room.hostId !== ws.pid) return;
         room.state = 'race';
-        const players = [...room.players.values()].map((p, slot) => ({ id: p.id, car: p.car, slot }));
+        const players = [...room.players.values()].map((p, slot) => ({ id: p.id, car: p.car, slot, kind: 'human' }));
+        for (let slot = players.length; slot < TOTAL_RACERS; slot++) {
+          players.push({ id: `ai-${slot}`, car: (slot * 3 + 1) % CAR_COUNT, slot, kind: 'ai' });
+        }
         broadcast(room, { t: 'start', startAt: Date.now() + COUNTDOWN_MS, laps: LAPS, players });
         break;
       }

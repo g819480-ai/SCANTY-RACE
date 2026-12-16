@@ -1,14 +1,15 @@
 # Turbo Racers
 
-3D online 2-player racing game that runs in the browser (and installs to the home screen like an app).
-Three.js graphics, a tiny Node.js server for rooms, 8 cars, a garage, touch / tilt / keyboard controls.
+3D arcade racing game that runs in the browser (and installs to the home screen like an app).
+Three.js graphics, six-racer grids, five independent AI racers, private two-player rooms, 8 cars, a garage,
+and touch / tilt / keyboard controls.
 
 ## Play
 
-1. Player A opens the site, picks a car, taps **Create room**, and shares the 5-letter code (or **Copy invite link**).
-2. Player B opens the site (or the invite link), picks a car, enters the code, taps **Join**.
-3. Player A taps **Start race**. 3 laps. Host can **Race again** afterwards.
-4. **Practice alone** works without a server connection.
+1. Player A opens the site, picks a car, taps **Create room**, and uses **Copy room code**.
+2. Player B opens the site (or the invite link), picks a car, enters the code, and taps **Join**.
+3. Player A taps **Start race**. Both humans race alongside four AI opponents.
+4. **Practice alone** starts one human against five AI opponents without a server connection.
 
 Controls: keyboard W/A/S/D or arrows, Space = drift. Phone: on-screen buttons (landscape), optional tilt steering
 and auto-gas in the menu (tick *Invert tilt* if it steers the wrong way on your phone).
@@ -60,10 +61,10 @@ Then connect the repository to your host.
 
 ## How multiplayer works
 
-Each player simulates their own car locally (so steering feels instant) and sends position/velocity 20 times a second;
-the server relays it to the other player, who sees a smoothed copy. The server also starts both races at the same
-moment (clock-synced countdown). Lap counting is done on each player's device, which is fine for friends but not
-cheat-proof, so add server-side checks before using this for ranked or competitive play.
+Each human player simulates their own car locally (so steering feels instant) and sends position/velocity 20 times a second;
+the server relays it to the other player, who sees a smoothed copy. The server starts both races at the same moment
+and sends the six participant slots. Four AI opponents are simulated independently on each client with the same
+track-based controller. Lap counting and results are still client-side and are not cheat-proof for ranked play.
 
 ## Cars
 
