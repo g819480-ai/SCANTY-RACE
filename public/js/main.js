@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { CARS, ratings, buildCar } from './cars.js';
 import { createTrackData, buildTrackVisuals } from './track.js';
-import { makeCarState, stepCar, collide, lerpAngle } from './physics.js';
+import { makeCarState, stepCar, collide, lerpAngle, NEUTRAL_INPUT } from './physics.js';
 import { Input } from './input.js';
 import { Net } from './net.js';
 import { Sound } from './audio.js';
@@ -480,8 +480,8 @@ function update(dt) {
       const localRacers = [...G.racers.values()].filter((r) => r.isMe || (!G.online && r.isAI));
       for (const r of localRacers) {
         const inp = r.isMe
-          ? (G.phase === 'racing' && !r.finished ? Input.get() : { steer: 0, throttle: 0, brake: 1, handbrake: false })
-          : (G.phase === 'racing' && !r.finished ? aiInput(r, [...G.racers.values()], track, STEP) : { steer: 0, throttle: 0, brake: 1, handbrake: false });
+          ? (G.phase === 'racing' && !r.finished ? Input.get() : NEUTRAL_INPUT)
+          : (G.phase === 'racing' && !r.finished ? aiInput(r, [...G.racers.values()], track, STEP) : NEUTRAL_INPUT);
         const impact = stepCar(r.st, r.spec, inp, STEP, track);
         if (impact > 6 && r.isMe) Sound.thud();
         if (G.phase === 'racing') updateProgress(r);

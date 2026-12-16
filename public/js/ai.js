@@ -56,7 +56,9 @@ export function aiInput(racer, nearby, track, dt) {
   const target = targetPoint(track, racer, profile, nearby);
   const desired = Math.atan2(target.x - st.x, target.z - st.z);
   const headingError = wrapAngle(desired - st.theta);
-  const steerTarget = clamp(headingError * (1.8 + profile.aggression), -1, 1);
+  // Physics defines positive steering as a decrease in heading, so negate the
+  // target-heading error to turn toward the waypoint rather than away from it.
+  const steerTarget = clamp(-headingError * (1.8 + profile.aggression), -1, 1);
   const steer = st.steer + (steerTarget - st.steer) * (1 - Math.exp(-profile.reaction * dt));
   const speed = Math.max(0, st.vf);
   const wanted = targetSpeed(track, racer, profile);
@@ -66,7 +68,7 @@ export function aiInput(racer, nearby, track, dt) {
   // Recover from a large excursion without teleporting or following the human.
   const recovery = Math.abs(loc.d) > 7;
   return {
-    steer: recovery ? clamp(loc.d * 0.22, -1, 1) : steer,
+    steer: recovery ? clamp(-loc.d * 0.12, -0.65, 0.65) : steer,
     throttle: recovery ? 0.8 : throttle,
     brake: recovery ? 0 : brake,
     handbrake: !recovery && Math.abs(headingError) > 1.0 && speed > 14,

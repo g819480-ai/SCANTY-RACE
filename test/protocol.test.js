@@ -74,6 +74,8 @@ test('six racers and identical authoritative AI snapshots reach both clients', a
   const snapshotA = await ai.next('ai');
   const snapshotB = await bi.next('ai');
   assert.deepEqual(snapshotA.racers, snapshotB.racers);
+  assert.equal(snapshotA.racers.length, 4);
+  assert.ok(snapshotA.racers.every((racer) => racer.vf > 0), 'all private multiplayer AI racers should accelerate forward after GO');
   const stateA = await ai.next('state');
   const stateB = await bi.next('state');
   assert.equal(stateA.racers.length, 6);

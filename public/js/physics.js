@@ -10,6 +10,8 @@ export function makeCarState() {
   return { x: 0, z: 0, theta: 0, vx: 0, vz: 0, steer: 0, yaw: 0, vf: 0, vr: 0, hint: -1, loc: null, braking: false };
 }
 
+export const NEUTRAL_INPUT = Object.freeze({ steer: 0, throttle: 0, brake: 0, handbrake: false });
+
 export function stepCar(st, spec, inp, dt, track) {
   const vmax = spec.top / 3.6;
   const fx = Math.sin(st.theta), fz = Math.cos(st.theta);
@@ -27,11 +29,12 @@ export function stepCar(st, spec, inp, dt, track) {
     else acc += spec.accel * thr * Math.max(0, 1 - Math.max(0, vf) / vmax);
   }
   if (brk > 0) {
-    if (vf > 0.5) acc -= spec.accel * 1.7 * brk;
-    else if (vf > -9) acc -= spec.accel * 0.55 * brk;
+    if (vf > 0) acc -= spec.accel * 1.7 * brk;
   }
 
   vf += acc * dt;
+  // Brakes cannot be used as reverse gear: clamp any braking overshoot at rest.
+  if (brk > 0) vf = Math.max(0, vf);
   if (thr === 0 && brk === 0) {
     const f = Math.min(Math.abs(vf), 3 * dt);
     vf -= Math.sign(vf) * f;
